@@ -1,0 +1,283 @@
+name: Release Turnip A722
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'What to check/build: "both" (stable + nightly), "stable", "nightly", or "custom"'
+        required: false
+        type: string
+        default: 'both'
+      mesa_ref:
+        description: 'Only used when mode=custom: tag, "main", or 40-char SHA'
+        required: false
+        type: string
+        default: ''
+      include_rc:
+        description: 'Include -rc tags when resolving latest stable release'
+        required: false
+        type: boolean
+        default: false
+      variants:
+        description: 'Variants to build: "all" (default + gmem), "base", or "gmem"'
+        required: false
+        type: string
+        default: 'all'
+      replace:
+        description: 'Replace an existing GitHub Release with the same tag'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: turnip-a722-release
+  cancel-in-progress: false
+
+env:
+  MESA_REPO: https://gitlab.freedesktop.org/mesa/mesa
+  DRIVER_NAME: Turnip A722
+  DRIVER_DESCRIPTION: Turnip Vulkan driver for Adreno 722
+  DRIVER_AUTHOR: SjDuque
+  ZIP_PREFIX: Turnip-A722
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      targets: ${{ steps.resolve.outputs.targets }}
+    steps:
+      - name: Resolve stable and nightly Mesa targets
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode || 'both' }}
+          CUSTOM_REF: ${{ inputs.mesa_ref || '' }}
+          INCLUDE_RC: ${{ inputs.include_rc || false }}
+          REPLACE: ${{ inputs.replace || (github.event_name == 'push') }}
+        run: |
+          set -euo pipefail
+
+          resolve_commit() {
+            local ref="$1"
+            local refs commit
+            refs=$(git ls-remote "$MESA_REPO" "refs/heads/${ref}" "refs/tags/${ref}" "refs/tags/${ref}^{}")
+            commit=$(awk '$2 ~ /\^\{\}$/ {print $1}' <<< "$refs")
+            [ -n "$commit" ] || commit=$(awk 'NR == 1 {print $1}' <<< "$refs")
+            if [ -z "$commit" ] && [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+              commit="$ref"
+            fi
+            echo "$commit"
+          }
+
+          targets="[]"
+          add_target() {
+            targets=$(python3 -c '
+          import json, sys
+          arr = json.loads(sys.argv[1])
+          arr.append({
+              "kind": sys.argv[2],
+              "tag": sys.argv[3],
+              "build_version": sys.argv[4],
+              "mesa_ref": sys.argv[5],
+              "mesa_commit": sys.argv[6],
+              "prerelease": sys.argv[7] == "true",
+              "replace": sys.argv[8] == "true",
+          })
+          print(json.dumps(arr))
+          ' "$targets" "$1" "$2" "$3" "$4" "$5" "$6" "$7")
+          }
+
+          if [ "$MODE" = "custom" ]; then
+            [ -n "$CUSTOM_REF" ] || { echo "::error::mesa_ref is required when mode=custom"; exit 1; }
+            commit=$(resolve_commit "$CUSTOM_REF")
+            [ -n "$commit" ] || { echo "::error::Mesa ref '$CUSTOM_REF' not found"; exit 1; }
+            if [[ "$CUSTOM_REF" == mesa-* ]]; then
+              tag="$CUSTOM_REF"
+              ver="${CUSTOM_REF#mesa-}"
+              pre="false"
+            else
+              tag="mesa-nightly-$(date -u +%Y%m%d)-${commit:0:7}"
+              ver="nightly-$(date -u +%Y%m%d)-${commit:0:7}"
+              pre="true"
+            fi
+            if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$REPLACE" != "true" ]; then
+              echo "Release $tag already exists; skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              add_target "custom" "$tag" "$ver" "$CUSTOM_REF" "$commit" "$pre" "$REPLACE"
+            fi
+            echo "targets=$targets" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 1. Stable check
+          if [ "$MODE" = "both" ] || [ "$MODE" = "stable" ]; then
+            if [ "$INCLUDE_RC" = "true" ]; then
+              pattern='^mesa-[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'
+            else
+              pattern='^mesa-[0-9]+\.[0-9]+\.[0-9]+$'
+            fi
+            latest_tag=$(git ls-remote --tags --refs "$MESA_REPO" 'refs/tags/mesa-*' \
+              | awk '{print $2}' \
+              | sed 's|^refs/tags/||' \
+              | grep -E "$pattern" \
+              | sort -V \
+              | tail -n1 || true)
+            [ -n "$latest_tag" ] || { echo "::error::No matching mesa-* tag found"; exit 1; }
+            stable_commit=$(resolve_commit "$latest_tag")
+            if gh release view "$latest_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$REPLACE" != "true" ]; then
+              echo "Stable: $latest_tag already released." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Stable: queuing $latest_tag ($stable_commit)" | tee -a "$GITHUB_STEP_SUMMARY"
+              add_target "stable" "$latest_tag" "${latest_tag#mesa-}" "$latest_tag" "$stable_commit" "false" "$REPLACE"
+            fi
+          fi
+
+          # 2. Nightly (main) check
+          if [ "$MODE" = "both" ] || [ "$MODE" = "nightly" ]; then
+            main_commit=$(resolve_commit "main")
+            [ -n "$main_commit" ] || { echo "::error::Could not resolve Mesa main"; exit 1; }
+
+            prev_nightly_commit=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" \
+              --jq '[.[] | select(.tag_name | startswith("mesa-nightly-"))][0].body // ""' \
+              | grep -oE 'mesa/-/commit/[0-9a-f]{40}' | head -n1 | cut -d/ -f3 || true)
+
+            need_nightly="true"
+            if [ -n "$prev_nightly_commit" ] && [ "$prev_nightly_commit" = "$main_commit" ] && [ "$REPLACE" != "true" ]; then
+              need_nightly="false"
+              echo "Nightly: Mesa main unchanged ($main_commit)." | tee -a "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$prev_nightly_commit" ] && [ "$REPLACE" != "true" ]; then
+              # Only rebuild nightly when Turnip/Vulkan/gralloc paths changed.
+              mkdir -p /tmp/mesa-check
+              git -C /tmp/mesa-check init -q
+              git -C /tmp/mesa-check remote add origin "$MESA_REPO"
+              git -C /tmp/mesa-check fetch -q --filter=blob:none --depth=200 origin main || true
+              if git -C /tmp/mesa-check merge-base --is-ancestor "$prev_nightly_commit" "$main_commit" 2>/dev/null; then
+                changed=$(git -C /tmp/mesa-check diff --name-only "$prev_nightly_commit" "$main_commit" -- \
+                  src/freedreno src/vulkan/runtime src/util/u_gralloc || true)
+                if [ -z "$changed" ]; then
+                  need_nightly="false"
+                  echo "Nightly: no changes in src/freedreno, src/vulkan/runtime, or src/util/u_gralloc since ${prev_nightly_commit:0:12}." | tee -a "$GITHUB_STEP_SUMMARY"
+                fi
+              fi
+            fi
+
+            if [ "$need_nightly" = "true" ]; then
+              today=$(date -u +%Y%m%d)
+              nightly_tag="mesa-nightly-${today}"
+              nightly_ver="nightly-${today}"
+              nightly_replace="$REPLACE"
+              if gh release view "$nightly_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                nightly_replace="true"
+                echo "Nightly: updating $nightly_tag in place (${main_commit:0:12})" | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                echo "Nightly: queuing $nightly_tag (${main_commit:0:12})" | tee -a "$GITHUB_STEP_SUMMARY"
+              fi
+              add_target "nightly" "$nightly_tag" "$nightly_ver" "main" "$main_commit" "true" "$nightly_replace"
+            fi
+          fi
+
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.targets) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      BUILD_VERSION: ${{ matrix.target.build_version }}
+      BUILD_TARGET: android
+      MESA_REF: ${{ matrix.target.mesa_commit }}
+      BUILD_VARIANTS: ${{ inputs.variants || 'all' }}
+      NDK_VERSION: android-ndk-r30
+      ANDROID_NDK_HOME: ''
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      RELEASE_TAG: ${{ matrix.target.tag }}
+      IS_PRERELEASE: ${{ matrix.target.prerelease }}
+      REPLACE_RELEASE: ${{ matrix.target.replace }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison glslang-tools ninja-build ccache zip unzip pkg-config python3-pip
+          sudo python3 -m pip install --quiet --break-system-packages meson mako packaging pyyaml
+          meson --version
+
+      - name: Cache Android NDK
+        uses: actions/cache@v4
+        with:
+          path: turnip_workdir/${{ env.NDK_VERSION }}
+          key: ndk-${{ env.NDK_VERSION }}
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-android-${{ matrix.target.kind }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-android-${{ matrix.target.kind }}-
+            ccache-android-
+
+      - name: Build Turnip A722 variants
+        run: |
+          set -o pipefail
+          bash ./turnip_builder.sh 2>&1 | tee build-android.log
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 release_notes.py > RELEASE_NOTES.md
+          mkdir -p release
+          cp out/*.zip release/
+          ls -l release/
+          cat RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-a722-${{ matrix.target.tag }}
+          path: |
+            out/
+            build-android.log
+            RELEASE_NOTES.md
+          if-no-files-found: error
+
+      - name: Delete existing release when replace=true
+        if: matrix.target.replace == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Turnip A722 (${{ env.RELEASE_TAG }})
+          body_path: RELEASE_NOTES.md
+          prerelease: ${{ matrix.target.prerelease }}
+          files: release/*.zip
+          fail_on_unmatched_files: true

@@ -1,0 +1,8 @@
+turnip_workdir/
+out/
+.ccache/
+RELEASE_NOTES.md
+*.zip
+*.tzst
+.DS_Store
+__pycache__
